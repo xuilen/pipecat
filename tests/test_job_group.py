@@ -779,6 +779,45 @@ class TestJobContext(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(response_msgs), 1)
         self.assertEqual(response_msgs[0].status, JobStatus.CANCELLED)
 
+    async def test_cancelled_request_send_cancels_job_group(self):
+        """Cancelling a requester while sending job requests cancels the group and workers."""
+        parent = StubTask("parent")
+        await setup_task(self.bus, self.registry, parent)
+
+        w1 = StubTask("w1")
+        w2 = StubTask("w2")
+        await setup_task(self.bus, self.registry, w1)
+        await setup_task(self.bus, self.registry, w2)
+
+        sent = []
+        second_send_entered = asyncio.Event()
+        original_send = self.bus.send
+
+        async def yielding_send(message):
+            sent.append(message)
+            if isinstance(message, BusJobRequestMessage) and message.target == "w2":
+                second_send_entered.set()
+                await asyncio.sleep(0.05)
+            await original_send(message)
+
+        self.bus.send = yielding_send
+
+        async def ask():
+            async with parent.job_group("w1", "w2", params=JobGroupParams(timeout=1.0)):
+                await asyncio.Event().wait()
+
+        task = asyncio.create_task(ask())
+        await asyncio.wait_for(second_send_entered.wait(), timeout=2.0)
+        task.cancel()
+
+        with self.assertRaises(asyncio.CancelledError):
+            await task
+
+        self.assertEqual(len(parent.job_groups), 0)
+        cancel_msgs = [m for m in sent if isinstance(m, BusJobCancelMessage)]
+        self.assertEqual({m.target for m in cancel_msgs}, {"w1", "w2"})
+        self.assertTrue(all(m.reason == "cancelled" for m in cancel_msgs))
+
 
 if __name__ == "__main__":
     unittest.main()
